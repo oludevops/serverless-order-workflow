@@ -3,7 +3,7 @@
 Event-driven order processing on AWS, deployed with AWS CDK (TypeScript), with Lambda functions written in Python.
 
 ```mermaid
-flowchart LR
+flowchart TB
     %% ---------- Client & identity ----------
     User(["Client / test user"])
     Cognito["Amazon Cognito<br/>User Pool"]
