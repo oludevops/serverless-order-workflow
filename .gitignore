@@ -1,0 +1,11 @@
+# personal / account-specific files: never commit
+setup/notifications.json
+.env
+*.local.json
+cdk.context.json
+# build and dependency output
+node_modules/
+cdk.out/
+__pycache__/
+.pytest_cache/
+.venv/
