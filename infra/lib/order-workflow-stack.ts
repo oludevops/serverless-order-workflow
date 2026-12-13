@@ -11,6 +11,8 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
+import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 
 export class OrderWorkflowStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -52,6 +54,21 @@ export class OrderWorkflowStack extends cdk.Stack {
 
     // ---------- EventBridge: custom bus for order events ----------
     const ordersBus = new events.EventBus(this, 'OrdersBus', { eventBusName: 'orders-bus' });
+
+    // ---------- SQS: fulfillment queue + dead-letter queue ----------
+    // Messages that fail 3 times are moved to the dead-letter queue (DLQ) instead of being retried forever.
+    const fulfillmentDlq = new sqs.Queue(this, 'FulfillmentDLQ', {
+      retentionPeriod: cdk.Duration.days(14),          // keep failed messages for 2 weeks for investigation
+      encryption: sqs.QueueEncryption.SQS_MANAGED,     // encryption at rest
+      enforceSSL: true,                                // reject unencrypted (non-HTTPS) requests
+    });
+
+    const fulfillmentQueue = new sqs.Queue(this, 'FulfillmentQueue', {
+      visibilityTimeout: cdk.Duration.seconds(60),     // AWS guidance: at least 6x the consumer function's timeout (10s)
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      deadLetterQueue: { queue: fulfillmentDlq, maxReceiveCount: 3 },   // after 3 failed receives -> DLQ
+    });
 
     // ---------- Lambda: shared settings ----------
     // AWS's official Powertools layer. The SSM parameter is resolved at deploy time, so the latest version is used without hard-coding it.
@@ -124,6 +141,24 @@ export class OrderWorkflowStack extends cdk.Stack {
       environment: powertoolsEnv,
     });
 
+    // ---------- Fulfillment function (reads the queue) ----------
+    const fulfillOrderFn = new lambda.Function(this, 'FulfillOrderFn', {
+      ...commonFunctionProps,
+      description: 'Reads paid orders from SQS and marks them FULFILLED',
+      code: lambda.Code.fromAsset(path.join(servicesDir, 'fulfill_order')),
+      logGroup: newLogGroup('FulfillOrder'),
+      environment: { ...powertoolsEnv, TABLE_NAME: ordersTable.tableName },
+    });
+    // Least privilege: UpdateItem only (not full write access), on this table only.
+    ordersTable.grant(fulfillOrderFn, 'dynamodb:UpdateItem');
+    // Lambda polls the queue and passes messages in batches of up to 10.
+    // reportBatchItemFailures: only the failed messages in a batch are retried, not the whole batch.
+    fulfillOrderFn.addEventSource(new SqsEventSource(fulfillmentQueue, {
+      batchSize: 10,
+      maxBatchingWindow: cdk.Duration.seconds(2),
+      reportBatchItemFailures: true,
+    }));
+
     // ---------- Step Functions: the order workflow ----------
     // Workflow input = the OrderPlaced event's detail: { orderId, customerId, item, quantity }.
     // Each step adds its result under its own key (resultPath), so the original order data is kept all the way through.
@@ -182,9 +217,22 @@ export class OrderWorkflowStack extends cdk.Stack {
 
     markFailed.next(new sfn.Fail(this, 'Order Failed', { error: 'OrderFailed', cause: 'A workflow step failed; see failureReason on the order' }));
 
+    // Direct SQS integration: Step Functions sends the paid order to the fulfillment queue itself, with no Lambda function.
+    const sendToFulfillment = new tasks.SqsSendMessage(this, 'Send to Fulfillment', {
+      queue: fulfillmentQueue,
+      messageBody: sfn.TaskInput.fromObject({
+        orderId: sfn.JsonPath.stringAt('$.orderId'),
+        item: sfn.JsonPath.stringAt('$.item'),
+        quantity: sfn.JsonPath.numberAt('$.quantity'),
+      }),
+      resultPath: sfn.JsonPath.DISCARD,
+    });
+    sendToFulfillment.addRetry({ errors: ['States.TaskFailed'], interval: cdk.Duration.seconds(1), maxAttempts: 2, backoffRate: 2 });
+
     const definition = reserveInventory
       .next(processPayment)
       .next(markPaid)
+      .next(sendToFulfillment)
       .next(new sfn.Succeed(this, 'Order Paid'));
 
     const orderWorkflow = new sfn.StateMachine(this, 'OrderWorkflow', {
@@ -199,7 +247,7 @@ export class OrderWorkflowStack extends cdk.Stack {
         includeExecutionData: false,
       },
     });
-    // CDK grants the workflow permission to invoke the two functions and to update this table only.
+    // CDK grants the workflow permission to invoke the two functions, update this table and send to the fulfillment queue only.
 
     // ---------- EventBridge rule: OrderPlaced -> start the workflow ----------
     new events.Rule(this, 'OrderPlacedRule', {
@@ -243,6 +291,8 @@ export class OrderWorkflowStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });
     new cdk.CfnOutput(this, 'EventBusName', { value: ordersBus.eventBusName });
     new cdk.CfnOutput(this, 'StateMachineArn', { value: orderWorkflow.stateMachineArn });
+    new cdk.CfnOutput(this, 'FulfillmentQueueUrl', { value: fulfillmentQueue.queueUrl });
+    new cdk.CfnOutput(this, 'DeadLetterQueueUrl', { value: fulfillmentDlq.queueUrl });
     new cdk.CfnOutput(this, 'Region', { value: this.region });
   }
 }
