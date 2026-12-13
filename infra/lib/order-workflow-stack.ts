@@ -13,6 +13,10 @@ import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 
 export class OrderWorkflowStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -284,6 +288,138 @@ export class OrderWorkflowStack extends cdk.Stack {
     orders.addMethod('POST', new apigw.LambdaIntegration(createOrderFn), requireLogin);   // POST /orders
     orders.addResource('{id}').addMethod('GET', new apigw.LambdaIntegration(getOrderFn), requireLogin);   // GET /orders/{id}
 
+    // =====================================================================
+    // ---------- Observability: alarms, notifications, dashboard ----------
+    // =====================================================================
+
+    // SNS topic that alarms publish to. Your email is passed at deploy time (never stored in this public repo):
+    //   npx cdk deploy -c alarmEmail=you@example.com
+    const alarmTopic = new sns.Topic(this, 'AlarmTopic', {
+      displayName: 'Order workflow alarms',
+      enforceSSL: true,
+    });
+    const alarmEmail: string | undefined = this.node.tryGetContext('alarmEmail');
+    if (alarmEmail) {
+      alarmTopic.addSubscription(new subscriptions.EmailSubscription(alarmEmail));
+    } else {
+      cdk.Annotations.of(this).addWarningV2('order-workflow:noAlarmEmail',
+        'No alarm email given. Deploy with -c alarmEmail=you@example.com to receive alarm notifications.');
+    }
+    const notify = new cwActions.SnsAction(alarmTopic);
+
+    // Alarm 1: anything in the dead-letter queue means an order could not be fulfilled and needs a human.
+    const dlqAlarm = new cloudwatch.Alarm(this, 'DlqNotEmptyAlarm', {
+      alarmName: 'order-workflow-dlq-not-empty',
+      alarmDescription: 'Messages in the fulfillment dead-letter queue: orders that could not be fulfilled. Investigate, fix, then redrive.',
+      metric: fulfillmentDlq.metricApproximateNumberOfMessagesVisible({ period: cdk.Duration.minutes(1), statistic: 'Maximum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // Alarm 2: several workflow failures in 5 minutes (a single failure can be a normal business outcome, e.g. card declined).
+    const workflowFailedAlarm = new cloudwatch.Alarm(this, 'WorkflowFailuresAlarm', {
+      alarmName: 'order-workflow-executions-failing',
+      alarmDescription: '3 or more order workflow executions failed within 5 minutes.',
+      metric: orderWorkflow.metricFailed({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+      threshold: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // Alarm 3: any server-side (5xx) error from the API means customers are being failed.
+    const api5xxAlarm = new cloudwatch.Alarm(this, 'Api5xxAlarm', {
+      alarmName: 'order-workflow-api-5xx',
+      alarmDescription: 'The orders API returned server errors (5xx).',
+      metric: api.metricServerError({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    for (const alarm of [dlqAlarm, workflowFailedAlarm, api5xxAlarm]) {
+      alarm.addAlarmAction(notify);   // email when the alarm fires
+      alarm.addOkAction(notify);      // email again when it recovers
+    }
+
+    // Dashboard: the golden signals (traffic, errors, latency, saturation) for every part of the system, defined as code.
+    const allFunctions: Array<[string, lambda.Function]> = [
+      ['create-order', createOrderFn],
+      ['get-order', getOrderFn],
+      ['reserve-inventory', reserveInventoryFn],
+      ['process-payment', processPaymentFn],
+      ['fulfill-order', fulfillOrderFn],
+    ];
+    const perFunction = (fn: (f: lambda.Function) => cloudwatch.Metric) =>
+      allFunctions.map(([label, f]) => fn(f).with({ label, period: cdk.Duration.minutes(1) }));
+    const oneMinute = { period: cdk.Duration.minutes(1) };
+
+    const dashboard = new cloudwatch.Dashboard(this, 'OrderWorkflowDashboard', {
+      dashboardName: 'order-workflow',
+      defaultInterval: cdk.Duration.hours(3),
+    });
+    dashboard.addWidgets(
+      new cloudwatch.TextWidget({
+        markdown: '# Order workflow\nAPI Gateway → Lambda → DynamoDB → EventBridge → Step Functions → SQS → fulfillment. Golden signals per layer; alarms email via SNS.',
+        width: 18, height: 2,
+      }),
+      new cloudwatch.AlarmStatusWidget({ title: 'Alarms', alarms: [dlqAlarm, workflowFailedAlarm, api5xxAlarm], width: 6, height: 2 }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({ title: 'API: requests', left: [api.metricCount({ ...oneMinute, statistic: 'Sum', label: 'requests' })], width: 8 }),
+      new cloudwatch.GraphWidget({
+        title: 'API: errors',
+        left: [
+          api.metricClientError({ ...oneMinute, statistic: 'Sum', label: '4xx (client)' }),
+          api.metricServerError({ ...oneMinute, statistic: 'Sum', label: '5xx (server)' }),
+        ],
+        width: 8,
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'API: latency (ms)',
+        left: [
+          api.metricLatency({ ...oneMinute, statistic: 'p50', label: 'p50' }),
+          api.metricLatency({ ...oneMinute, statistic: 'p95', label: 'p95' }),
+        ],
+        width: 8,
+      }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({ title: 'Lambda: invocations', left: perFunction((f) => f.metricInvocations({ statistic: 'Sum' })), width: 6 }),
+      new cloudwatch.GraphWidget({ title: 'Lambda: errors', left: perFunction((f) => f.metricErrors({ statistic: 'Sum' })), width: 6 }),
+      new cloudwatch.GraphWidget({ title: 'Lambda: duration p95 (ms)', left: perFunction((f) => f.metricDuration({ statistic: 'p95' })), width: 6 }),
+      new cloudwatch.GraphWidget({ title: 'Lambda: throttles', left: perFunction((f) => f.metricThrottles({ statistic: 'Sum' })), width: 6 }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: 'Workflow executions',
+        left: [
+          orderWorkflow.metricStarted({ ...oneMinute, statistic: 'Sum', label: 'started' }),
+          orderWorkflow.metricSucceeded({ ...oneMinute, statistic: 'Sum', label: 'succeeded' }),
+          orderWorkflow.metricFailed({ ...oneMinute, statistic: 'Sum', label: 'failed' }),
+        ],
+        width: 8,
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'Fulfillment queue',
+        left: [
+          fulfillmentQueue.metricApproximateNumberOfMessagesVisible({ ...oneMinute, statistic: 'Maximum', label: 'waiting' }),
+          fulfillmentQueue.metricApproximateNumberOfMessagesNotVisible({ ...oneMinute, statistic: 'Maximum', label: 'in flight' }),
+        ],
+        right: [fulfillmentQueue.metricApproximateAgeOfOldestMessage({ ...oneMinute, statistic: 'Maximum', label: 'oldest message age (s)' })],
+        width: 8,
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'Dead-letter queue',
+        left: [fulfillmentDlq.metricApproximateNumberOfMessagesVisible({ ...oneMinute, statistic: 'Maximum', label: 'messages in DLQ' })],
+        leftAnnotations: [{ value: 1, label: 'alarm threshold', color: '#d62728' }],
+        width: 8,
+      }),
+    );
+
     // ---------- Outputs ----------
     new cdk.CfnOutput(this, 'OrdersTableName', { value: ordersTable.tableName });
     new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });
@@ -293,6 +429,10 @@ export class OrderWorkflowStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'StateMachineArn', { value: orderWorkflow.stateMachineArn });
     new cdk.CfnOutput(this, 'FulfillmentQueueUrl', { value: fulfillmentQueue.queueUrl });
     new cdk.CfnOutput(this, 'DeadLetterQueueUrl', { value: fulfillmentDlq.queueUrl });
+    new cdk.CfnOutput(this, 'AlarmTopicArn', { value: alarmTopic.topicArn });
+    new cdk.CfnOutput(this, 'DashboardUrl', {
+      value: `https://${this.region}.console.aws.amazon.com/cloudwatch/home?region=${this.region}#dashboards:name=${dashboard.dashboardName}`,
+    });
     new cdk.CfnOutput(this, 'Region', { value: this.region });
   }
 }
