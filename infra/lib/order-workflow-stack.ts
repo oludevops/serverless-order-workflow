@@ -7,6 +7,10 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
+import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
+import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 
 export class OrderWorkflowStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -46,6 +50,9 @@ export class OrderWorkflowStack extends cdk.Stack {
       preventUserExistenceErrors: true,
     });
 
+    // ---------- EventBridge: custom bus for order events ----------
+    const ordersBus = new events.EventBus(this, 'OrdersBus', { eventBusName: 'orders-bus' });
+
     // ---------- Lambda: shared settings ----------
     // AWS's official Powertools layer. The SSM parameter is resolved at deploy time, so the latest version is used without hard-coding it.
     const powertoolsLayer = lambda.LayerVersion.fromLayerVersionArn(
@@ -64,11 +71,11 @@ export class OrderWorkflowStack extends cdk.Stack {
       timeout: cdk.Duration.seconds(10),
       tracing: lambda.Tracing.ACTIVE,             // X-Ray
       layers: [powertoolsLayer],
-      environment: {
-        TABLE_NAME: ordersTable.tableName,
-        POWERTOOLS_SERVICE_NAME: 'orders',
-        POWERTOOLS_LOG_LEVEL: 'INFO',
-      },
+    };
+
+    const powertoolsEnv = {
+      POWERTOOLS_SERVICE_NAME: 'orders',
+      POWERTOOLS_LOG_LEVEL: 'INFO',
     };
 
     // Each function gets its own log group with 1-week retention (old logs are deleted automatically).
@@ -78,11 +85,13 @@ export class OrderWorkflowStack extends cdk.Stack {
         removalPolicy: cdk.RemovalPolicy.DESTROY, // LAB ONLY
       });
 
+    // ---------- API functions ----------
     const createOrderFn = new lambda.Function(this, 'CreateOrderFn', {
       ...commonFunctionProps,
-      description: 'POST /orders: validate and save a new order as PENDING',
+      description: 'POST /orders: validate, save as PENDING, publish OrderPlaced',
       code: lambda.Code.fromAsset(path.join(servicesDir, 'create_order')),
       logGroup: newLogGroup('CreateOrder'),
+      environment: { ...powertoolsEnv, TABLE_NAME: ordersTable.tableName, EVENT_BUS_NAME: ordersBus.eventBusName },
     });
 
     const getOrderFn = new lambda.Function(this, 'GetOrderFn', {
@@ -90,11 +99,119 @@ export class OrderWorkflowStack extends cdk.Stack {
       description: 'GET /orders/{id}: return the caller\'s own order',
       code: lambda.Code.fromAsset(path.join(servicesDir, 'get_order')),
       logGroup: newLogGroup('GetOrder'),
+      environment: { ...powertoolsEnv, TABLE_NAME: ordersTable.tableName },
     });
 
     // Least privilege: write-only for create, read-only for get, both scoped to this table only.
     ordersTable.grantWriteData(createOrderFn);
     ordersTable.grantReadData(getOrderFn);
+    ordersBus.grantPutEventsTo(createOrderFn);   // create-order may publish to orders-bus and nowhere else
+
+    // ---------- Workflow functions (no table or bus access needed) ----------
+    const reserveInventoryFn = new lambda.Function(this, 'ReserveInventoryFn', {
+      ...commonFunctionProps,
+      description: 'Workflow step: reserve stock (simulated)',
+      code: lambda.Code.fromAsset(path.join(servicesDir, 'reserve_inventory')),
+      logGroup: newLogGroup('ReserveInventory'),
+      environment: powertoolsEnv,
+    });
+
+    const processPaymentFn = new lambda.Function(this, 'ProcessPaymentFn', {
+      ...commonFunctionProps,
+      description: 'Workflow step: take payment (simulated)',
+      code: lambda.Code.fromAsset(path.join(servicesDir, 'process_payment')),
+      logGroup: newLogGroup('ProcessPayment'),
+      environment: powertoolsEnv,
+    });
+
+    // ---------- Step Functions: the order workflow ----------
+    // Workflow input = the OrderPlaced event's detail: { orderId, customerId, item, quantity }.
+    // Each step adds its result under its own key (resultPath), so the original order data is kept all the way through.
+    // CDK automatically adds a Retry on every Lambda step for Lambda's own temporary service errors (throttling, service exceptions).
+
+    const reserveInventory = new tasks.LambdaInvoke(this, 'Reserve Inventory', {
+      lambdaFunction: reserveInventoryFn,
+      payloadResponseOnly: true,          // pass on only the function's return value, not Lambda's response metadata
+      resultPath: '$.reservation',
+    });
+    // OutOfStockError is a business error, so it is deliberately NOT retried: it goes straight to Catch.
+
+    const processPayment = new tasks.LambdaInvoke(this, 'Process Payment', {
+      lambdaFunction: processPaymentFn,
+      payloadResponseOnly: true,
+      resultPath: '$.payment',
+    });
+    // Temporary payment errors are retried with exponential backoff: wait 2s, then 4s, then 8s (3 retries), then give up.
+    processPayment.addRetry({
+      errors: ['PaymentGatewayTimeout'],   // PaymentDeclinedError is a business error and is NOT retried
+      interval: cdk.Duration.seconds(2),
+      maxAttempts: 3,
+      backoffRate: 2,
+    });
+
+    // Direct DynamoDB integration: Step Functions updates the table itself, with no Lambda function in between.
+    const markPaid = new tasks.DynamoUpdateItem(this, 'Mark Order PAID', {
+      table: ordersTable,
+      key: { orderId: tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$.orderId')) },
+      updateExpression: 'SET #status = :paid, paymentId = :paymentId, updatedAt = :now',
+      expressionAttributeNames: { '#status': 'status' },   // "status" is a DynamoDB reserved word, so it needs a placeholder
+      expressionAttributeValues: {
+        ':paid': tasks.DynamoAttributeValue.fromString('PAID'),
+        ':paymentId': tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$.payment.paymentId')),
+        ':now': tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$$.State.EnteredTime')),
+      },
+      resultPath: sfn.JsonPath.DISCARD,   // keep the workflow data unchanged
+    });
+
+    const markFailed = new tasks.DynamoUpdateItem(this, 'Mark Order FAILED', {
+      table: ordersTable,
+      key: { orderId: tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$.orderId')) },
+      updateExpression: 'SET #status = :failed, failureReason = :reason, updatedAt = :now',
+      expressionAttributeNames: { '#status': 'status' },
+      expressionAttributeValues: {
+        ':failed': tasks.DynamoAttributeValue.fromString('FAILED'),
+        ':reason': tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$.error.Error')),   // the error name, e.g. PaymentDeclinedError
+        ':now': tasks.DynamoAttributeValue.fromString(sfn.JsonPath.stringAt('$$.State.EnteredTime')),
+      },
+      resultPath: sfn.JsonPath.DISCARD,
+    });
+
+    // If a step still fails after its retries, Catch sends the order to "Mark Order FAILED" instead of leaving it stuck at PENDING.
+    reserveInventory.addCatch(markFailed, { resultPath: '$.error' });
+    processPayment.addCatch(markFailed, { resultPath: '$.error' });
+
+    markFailed.next(new sfn.Fail(this, 'Order Failed', { error: 'OrderFailed', cause: 'A workflow step failed; see failureReason on the order' }));
+
+    const definition = reserveInventory
+      .next(processPayment)
+      .next(markPaid)
+      .next(new sfn.Succeed(this, 'Order Paid'));
+
+    const orderWorkflow = new sfn.StateMachine(this, 'OrderWorkflow', {
+      stateMachineName: 'order-workflow',
+      stateMachineType: sfn.StateMachineType.STANDARD,   // Standard: full visual execution history (good for auditing and demos)
+      definitionBody: sfn.DefinitionBody.fromChainable(definition),
+      timeout: cdk.Duration.minutes(5),
+      tracingEnabled: true,                                // X-Ray
+      logs: {
+        destination: newLogGroup('OrderWorkflow'),
+        level: sfn.LogLevel.ERROR,                         // log failed steps only, to keep log volume (and cost) low
+        includeExecutionData: false,
+      },
+    });
+    // CDK grants the workflow permission to invoke the two functions and to update this table only.
+
+    // ---------- EventBridge rule: OrderPlaced -> start the workflow ----------
+    new events.Rule(this, 'OrderPlacedRule', {
+      eventBus: ordersBus,
+      description: 'Start the order workflow for every OrderPlaced event',
+      eventPattern: { source: ['orders.api'], detailType: ['OrderPlaced'] },
+      targets: [
+        new targets.SfnStateMachine(orderWorkflow, {
+          input: events.RuleTargetInput.fromEventPath('$.detail'),   // the workflow receives just the order data
+        }),
+      ],
+    });
 
     // ---------- API Gateway: REST API protected by Cognito ----------
     const api = new apigw.RestApi(this, 'OrdersApi', {
@@ -124,6 +241,8 @@ export class OrderWorkflowStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: userPoolClient.userPoolClientId });
     new cdk.CfnOutput(this, 'ApiUrl', { value: api.url });
+    new cdk.CfnOutput(this, 'EventBusName', { value: ordersBus.eventBusName });
+    new cdk.CfnOutput(this, 'StateMachineArn', { value: orderWorkflow.stateMachineArn });
     new cdk.CfnOutput(this, 'Region', { value: this.region });
   }
 }

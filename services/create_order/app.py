@@ -1,4 +1,4 @@
-"""POST /orders: validate the request, save the order as PENDING, return 201."""
+"""POST /orders: validate the request, save the order as PENDING, publish OrderPlaced, return 201."""
 import json
 import os
 import uuid
@@ -8,9 +8,11 @@ import boto3
 from aws_lambda_powertools import Logger, Tracer
 
 logger = Logger(service="orders")      # structured JSON logs (one JSON object per log line)
-tracer = Tracer(service="orders")      # X-Ray tracing; also traces boto3 calls to DynamoDB
+tracer = Tracer(service="orders")      # X-Ray tracing; also traces boto3 calls to DynamoDB and EventBridge
 
 TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])   # created once per container and reused across invocations
+EVENTS = boto3.client("events")
+EVENT_BUS_NAME = os.environ["EVENT_BUS_NAME"]
 
 MAX_QUANTITY = 100
 
@@ -41,6 +43,32 @@ def validate(payload: dict) -> list[str]:
     return errors
 
 
+@tracer.capture_method
+def publish_order_placed(order: dict) -> None:
+    """Announce the new order on the custom EventBridge bus. A rule on the bus starts the workflow."""
+    result = EVENTS.put_events(
+        Entries=[
+            {
+                "EventBusName": EVENT_BUS_NAME,
+                "Source": "orders.api",
+                "DetailType": "OrderPlaced",
+                "Detail": json.dumps(
+                    {
+                        "orderId": order["orderId"],
+                        "customerId": order["customerId"],
+                        "item": order["item"],
+                        "quantity": order["quantity"],
+                    }
+                ),
+            }
+        ]
+    )
+    # put_events does not raise when an entry is rejected; it reports it in FailedEntryCount.
+    if result.get("FailedEntryCount", 0):
+        logger.error("OrderPlaced event was not accepted", extra={"order_id": order["orderId"], "result": result["Entries"]})
+        raise RuntimeError("Failed to publish OrderPlaced event")
+
+
 @logger.inject_lambda_context(log_event=False)   # adds request ID and cold-start flag to every log line; doesn't log the raw event (it holds the token)
 @tracer.capture_lambda_handler
 def handler(event, context):
@@ -68,7 +96,11 @@ def handler(event, context):
 
     # The condition guarantees we never overwrite an existing order, even in the very unlikely case of an ID collision.
     TABLE.put_item(Item=order, ConditionExpression="attribute_not_exists(orderId)")
-
     tracer.put_annotation(key="orderId", value=order["orderId"])   # makes the order searchable in X-Ray
+
+    # Save first, then announce. If publishing fails, the order stays PENDING and the error is logged.
+    # (Production option: publish from a DynamoDB Stream or use the transactional outbox pattern, so the two can't drift apart.)
+    publish_order_placed(order)
+
     logger.info("Order created", extra={"order_id": order["orderId"]})
     return _response(201, order)
