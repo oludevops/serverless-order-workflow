@@ -364,9 +364,9 @@ export class OrderWorkflowStack extends cdk.Stack {
     dashboard.addWidgets(
       new cloudwatch.TextWidget({
         markdown: '# Order workflow\nAPI Gateway → Lambda → DynamoDB → EventBridge → Step Functions → SQS → fulfillment. Golden signals per layer; alarms email via SNS.',
-        width: 18, height: 2,
+        width: 18, height: 4,
       }),
-      new cloudwatch.AlarmStatusWidget({ title: 'Alarms', alarms: [dlqAlarm, workflowFailedAlarm, api5xxAlarm], width: 6, height: 2 }),
+      new cloudwatch.AlarmStatusWidget({ title: 'Alarms', alarms: [dlqAlarm, workflowFailedAlarm, api5xxAlarm], width: 6, height: 4 }),
     );
     dashboard.addWidgets(
       new cloudwatch.GraphWidget({ title: 'API: requests', left: [api.metricCount({ ...oneMinute, statistic: 'Sum', label: 'requests' })], width: 8 }),
