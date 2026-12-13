@@ -1,0 +1,117 @@
+name: CI/CD
+
+# Pull requests: run the tests only (no AWS access).
+# Push to main (or a manual run): test, deploy to AWS, then run the live end-to-end tests.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read        # least privilege for the GITHUB_TOKEN; jobs that need AWS add id-token below
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false   # never cancel a deployment halfway through
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  test:
+    name: Unit + infrastructure tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'          # same as the Lambda runtime
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install Python test tools
+        run: pip install -r requirements-dev.txt
+      - name: Unit tests (pytest + moto, no AWS)
+        run: pytest -v
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Install CDK dependencies
+        working-directory: infra
+        run: npm ci
+      - name: Type-check
+        working-directory: infra
+        run: npx tsc --noEmit
+      - name: Infrastructure tests (CDK assertions)
+        working-directory: infra
+        run: npm test
+      - name: Synthesize CloudFormation
+        working-directory: infra
+        run: npx cdk synth OrderWorkflowStack --quiet
+
+  deploy:
+    name: Deploy to AWS
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write                       # lets this job request GitHub's OIDC token (no stored AWS keys)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Install CDK dependencies
+        working-directory: infra
+        run: npm ci
+
+      - name: Sign in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: github-deploy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Show changes (cdk diff)
+        working-directory: infra
+        run: npx cdk diff OrderWorkflowStack -c alarmEmail="${{ secrets.ALARM_EMAIL }}"
+
+      - name: Deploy (cdk deploy)
+        working-directory: infra
+        # No interactive approval in CI: changes are reviewed in the diff above and in pull requests.
+        run: npx cdk deploy OrderWorkflowStack --require-approval never -c alarmEmail="${{ secrets.ALARM_EMAIL }}"
+
+  integration:
+    name: End-to-end tests (live AWS)
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install Python test tools
+        run: pip install -r requirements-dev.txt
+
+      - name: Sign in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: github-integration-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: End-to-end tests against the deployed stack
+        run: pytest tests/integration -v
