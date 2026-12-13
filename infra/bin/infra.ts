@@ -21,6 +21,9 @@ new GithubOidcStack(app, 'GithubOidcStack', {
   description: 'GitHub Actions OIDC trust and least-privilege deploy role for serverless-order-workflow',
   repository: 'oludevops/serverless-order-workflow',
   branch: 'main',
+  // GitHub's immutable subject for this repository (owner@ownerId/repo@repoId), from:
+  //   gh api repos/oludevops/serverless-order-workflow/actions/oidc/customization/sub
+  subjectPrefix: 'repo:oludevops@99938589/serverless-order-workflow@1493376745',
 });
 
 // Tag every resource in the app so the lab's costs can be filtered in Cost Explorer.

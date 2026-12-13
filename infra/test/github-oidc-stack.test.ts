@@ -3,14 +3,22 @@ import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { GithubOidcStack } from '../lib/github-oidc-stack';
 
-const synth = (context: Record<string, string> = {}) => {
+const IMMUTABLE_PREFIX = 'repo:oludevops@99938589/serverless-order-workflow@1493376745';
+
+const synth = (context: Record<string, string> = {}, subjectPrefix: string | null = IMMUTABLE_PREFIX) => {   // null = no prefix
   const app = new cdk.App({ context });
   const stack = new GithubOidcStack(app, 'TestOidcStack', {
     env: { account: '123456789012', region: 'us-east-2' },
     repository: 'oludevops/serverless-order-workflow',
     branch: 'main',
+    subjectPrefix: subjectPrefix ?? undefined,
   });
   return Template.fromStack(stack);
+};
+
+const trustedSubject = (t: Template) => {
+  const role = Object.values(t.findResources('AWS::IAM::Role'))[0] as any;
+  return role.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals['token.actions.githubusercontent.com:sub'];
 };
 
 const template = synth();
@@ -27,6 +35,14 @@ test('reuses an existing provider instead of creating a second one when its ARN 
     .resourceCountIs('AWS::IAM::OIDCProvider', 0);
 });
 
+test('trusts GitHub\'s immutable subject (numeric owner and repository IDs) on main', () => {
+  expect(trustedSubject(template)).toBe(`${IMMUTABLE_PREFIX}:ref:refs/heads/main`);
+});
+
+test('falls back to the name-only subject format when no prefix is given', () => {
+  expect(trustedSubject(synth({}, null))).toBe('repo:oludevops/serverless-order-workflow:ref:refs/heads/main');
+});
+
 test('the deploy role only trusts tokens from this exact repository AND the main branch (no wildcards)', () => {
   template.hasResourceProperties('AWS::IAM::Role', {
     AssumeRolePolicyDocument: {
@@ -35,7 +51,7 @@ test('the deploy role only trusts tokens from this exact repository AND the main
         Condition: {
           StringEquals: {
             'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-            'token.actions.githubusercontent.com:sub': 'repo:oludevops/serverless-order-workflow:ref:refs/heads/main',
+            'token.actions.githubusercontent.com:sub': `${IMMUTABLE_PREFIX}:ref:refs/heads/main`,
           },
         },
       })],

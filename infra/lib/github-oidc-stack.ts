@@ -7,6 +7,14 @@ export interface GithubOidcStackProps extends cdk.StackProps {
   readonly repository: string;
   /** Only workflows running on this branch may assume the role. */
   readonly branch: string;
+  /**
+   * The start of the "sub" claim GitHub puts in its tokens for this repository.
+   * Repositories using GitHub's IMMUTABLE subject format include numeric IDs, e.g.
+   *   repo:oludevops@99938589/serverless-order-workflow@1493376745
+   * Find yours with: gh api repos/OWNER/REPO/actions/oidc/customization/sub  (the "sub_claim_prefix" field).
+   * @default `repo:${repository}` (GitHub's original name-only format)
+   */
+  readonly subjectPrefix?: string;
 }
 
 /**
@@ -37,6 +45,9 @@ export class GithubOidcStack extends cdk.Stack {
 
     // Trust policy: accept a GitHub token ONLY if it was issued for this repository AND this branch.
     // A fork, another repository, a pull request or any other branch gets a different "sub" claim and is refused.
+    // With the immutable format the numeric IDs never change or get reused, so the trust survives renames and
+    // can't be claimed by someone who later creates a repository with the same name.
+    const subject = `${props.subjectPrefix ?? `repo:${props.repository}`}:ref:refs/heads/${props.branch}`;
     const deployRole = new iam.Role(this, 'GithubDeployRole', {
       roleName: 'github-actions-serverless-order-workflow',
       description: `Assumed by GitHub Actions in ${props.repository} (${props.branch} only) to deploy and test OrderWorkflowStack`,
@@ -44,7 +55,7 @@ export class GithubOidcStack extends cdk.Stack {
       assumedBy: new iam.WebIdentityPrincipal(provider.oidcProviderArn, {
         StringEquals: {
           [`${issuer}:aud`]: 'sts.amazonaws.com',
-          [`${issuer}:sub`]: `repo:${props.repository}:ref:refs/heads/${props.branch}`,
+          [`${issuer}:sub`]: subject,
         },
       }),
     });
